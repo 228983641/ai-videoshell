@@ -1621,14 +1621,22 @@ fun VodPlayerScreen(
                             Text("定时关 ${sleepTimerRemainSec / 60}m", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24), modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
                         }
                     }
-                    // 醒目的端侧 OCR 水印 / 纯净度标识徽章
+                    // 醒目的端侧 OCR / 人工水印与纯净度标识徽章（点击即可一键循环切换：纯净无广 / 含广告水印 / 清除）
                     val activeSpd = siteSpeeds[activeSite.id]
-                    when (activeSpd?.watermarkState ?: 0) {
+                    val curWmState = activeSpd?.watermarkState ?: 0
+                    when (curWmState) {
                         2 -> {
                             val note = activeSpd?.watermarkNote.orEmpty().ifBlank { "含广告水印" }
-                            Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFFEF4444).copy(alpha = 0.22f)) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xFFEF4444).copy(alpha = 0.22f),
+                                modifier = Modifier.clickable {
+                                    app.siteStore.setManualWatermarkTag(activeSite.id, 1, "纯净无广")
+                                    hudText = "已人工改标「${activeSite.name}」为纯净无广（已提权）"
+                                }
+                            ) {
                                 Text(
-                                    text = "⚠ $note（已降权）",
+                                    text = "⚠ $note（点此改标）",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFFFCA5A5),
@@ -1637,12 +1645,36 @@ fun VodPlayerScreen(
                             }
                         }
                         1 -> {
-                            Surface(shape = RoundedCornerShape(6.dp), color = Color(0xFF22C55E).copy(alpha = 0.20f)) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = Color(0xFF22C55E).copy(alpha = 0.20f),
+                                modifier = Modifier.clickable {
+                                    app.siteStore.setManualWatermarkTag(activeSite.id, 2, "人工标有广告")
+                                    hudText = "已人工改标「${activeSite.name}」为含广告（已降权）"
+                                }
+                            ) {
                                 Text(
-                                    text = "✓ 纯净无广",
+                                    text = "✓ 纯净无广（点此改标）",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFF4ADE80),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = CinemaElevated,
+                                modifier = Modifier.clickable {
+                                    app.siteStore.setManualWatermarkTag(activeSite.id, 2, "人工标有广告")
+                                    hudText = "已人工标注「${activeSite.name}」含广告（再点可切纯净无广）"
+                                }
+                            ) {
+                                Text(
+                                    text = "🏷 标注广告/纯净",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CinemaSilver,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }

@@ -380,6 +380,35 @@ class AiSiteStore(context: Context) {
         _watermarkOcrEnabled.value = enabled
     }
 
+    /**
+     * 人工标注站点是否有广告 / 纯净无广（支持覆盖自动 OCR 结果，并立即同步权重排序与持久化快照）：
+     * @param state 0=清除标注, 1=纯净无广(提权), 2=含广告水印(降权)
+     * @param customNote 自定义备注（如“片头贴片”“棋牌跑马灯”等）
+     */
+    fun setManualWatermarkTag(siteId: String, state: Int, customNote: String = "") {
+        val cleanState = state.coerceIn(0, 2)
+        val note = when (cleanState) {
+            1 -> customNote.trim().ifBlank { "纯净无广" }
+            2 -> customNote.trim().ifBlank { "含广告水印" }
+            else -> ""
+        }
+        prefs.edit()
+            .putInt("wm_state_$siteId", cleanState)
+            .putString("wm_note_$siteId", note)
+            .apply()
+
+        synchronized(speedLock) {
+            val updated = _siteSpeeds.value.toMutableMap()
+            val prev = updated[siteId] ?: SiteSpeedResult(latencyMs = 1500L, available = true)
+            updated[siteId] = prev.copy(
+                watermarkState = cleanState,
+                watermarkNote = note
+            )
+            _siteSpeeds.value = updated
+            resortByCurrentSpeeds()
+        }
+    }
+
     /** 每次真实播放出错（含触发跨站秒切）记录失败战绩：降低该站点权重沉底，连续失败 >= 5 次自动关闭 */
     fun recordRealPlayFailure(siteId: String, reason: String = "播放失败") {
         val prev = _siteSpeeds.value[siteId]

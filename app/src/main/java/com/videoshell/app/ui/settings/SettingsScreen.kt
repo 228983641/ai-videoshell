@@ -113,6 +113,8 @@ fun SettingsScreen(app: VideoShellApp) {
     var newWatermarkKeyword by remember { mutableStateOf("") }
     var showDiagLogDialog by remember { mutableStateOf(false) }
     var diagFilter by remember { mutableStateOf("ALL") }
+    var manualTagSite by remember { mutableStateOf<com.videoshell.app.core.ai.StoredSite?>(null) }
+    var manualTagNote by remember { mutableStateOf("") }
 
     var initCfg by remember { mutableStateOf(app.siteStore.getApiConfig()) }
     var m3u8FilterOn by remember { mutableStateOf(app.m3u8AdFilterEnabled) }
@@ -548,6 +550,12 @@ fun SettingsScreen(app: VideoShellApp) {
                         Text(site.baseUrl, fontSize = 12.sp, color = CinemaSilver)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = {
+                            manualTagSite = site
+                            manualTagNote = siteSpeeds[site.id]?.watermarkNote.orEmpty()
+                        }) {
+                            Text("标注", fontSize = 12.sp, color = CinemaAmber)
+                        }
                         TextButton(onClick = {
                             app.siteStore.pinSiteToTop(site.id)
                             statusTip = "已置顶：${site.name}"
@@ -1211,6 +1219,82 @@ fun SettingsScreen(app: VideoShellApp) {
             confirmButton = {
                 TextButton(onClick = { showDiagLogDialog = false }) {
                     Text("关闭", color = CinemaCoral, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    manualTagSite?.let { targetSite ->
+        AlertDialog(
+            onDismissRequest = { manualTagSite = null },
+            containerColor = CinemaCard,
+            titleContentColor = CinemaWhite,
+            textContentColor = CinemaSilver,
+            title = { Text("人工标注：${targetSite.name}", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("人工标注将立即生效并覆盖自动 OCR 结果，同时联动首页与播放页权重排序：", fontSize = 12.sp, color = CinemaSilver)
+                    OutlinedTextField(
+                        value = manualTagNote,
+                        onValueChange = { manualTagNote = it },
+                        label = { Text("可选备注（如：片头贴片 / 棋牌跑马灯 / 纯净无广）", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("含片头广告", "含棋牌水印", "含低俗直播", "含跑马灯广告").forEach { preset ->
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = CinemaElevated,
+                                modifier = Modifier.clickable { manualTagNote = preset }
+                            ) {
+                                Text(preset, color = CinemaAmber, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                            }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF22C55E).copy(alpha = 0.22f),
+                            modifier = Modifier.weight(1f).clickable {
+                                app.siteStore.setManualWatermarkTag(targetSite.id, 1, "纯净无广")
+                                statusTip = "已人工标注「${targetSite.name}」为纯净无广（已提权）"
+                                manualTagSite = null
+                            }
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                                Text("✓ 标为纯净无广", color = Color(0xFF4ADE80), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFEF4444).copy(alpha = 0.22f),
+                            modifier = Modifier.weight(1f).clickable {
+                                val note = manualTagNote.trim().ifBlank { "含广告水印" }
+                                app.siteStore.setManualWatermarkTag(targetSite.id, 2, note)
+                                statusTip = "已人工标注「${targetSite.name}」为 $note（已降权）"
+                                manualTagSite = null
+                            }
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
+                                Text("⚠ 标为有广告", color = Color(0xFFFCA5A5), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    app.siteStore.setManualWatermarkTag(targetSite.id, 0)
+                    statusTip = "已清除「${targetSite.name}」的广告/纯净标注"
+                    manualTagSite = null
+                }) {
+                    Text("清除标注", color = CinemaSilver)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { manualTagSite = null }) {
+                    Text("取消", color = CinemaCoral)
                 }
             }
         )

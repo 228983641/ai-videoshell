@@ -1353,11 +1353,11 @@ class AiSiteRunner(
 
         fun getCachedCategories(siteId: String): List<SiteCategory> = CATEGORY_CACHE[siteId].orEmpty()
 
-        /** P2 纯内存 0ms 查询（仅读 ConcurrentHashMap，严禁在主线程触碰磁盘 I/O） */
+        /** P2 纯内存 0ms 查询（仅读 ConcurrentHashMap，严禁在主线程触碰磁盘 I/O；自动丢弃含乱码替换符的旧缓存） */
         fun getMemoryCachedHome(siteId: String, category: String): Pair<List<VodCard>, Boolean>? {
             val key = "$siteId:$category:p1"
             HOME_CACHE[key]?.let { (exp, list) ->
-                if (list.isNotEmpty()) return list to (exp > System.currentTimeMillis())
+                if (list.isNotEmpty() && list.none { it.title.contains('\uFFFD') }) return list to (exp > System.currentTimeMillis())
             }
             return null
         }
