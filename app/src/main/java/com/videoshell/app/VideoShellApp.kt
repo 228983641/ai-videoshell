@@ -10,6 +10,8 @@ import com.videoshell.app.core.ai.AiSiteAnalyzer
 import com.videoshell.app.core.ai.AiSiteStore
 import com.videoshell.app.core.data.AppDatabase
 import com.videoshell.app.core.data.ShellRepository
+import com.videoshell.app.core.log.AppDiagnosticLog
+import com.videoshell.app.core.log.LogCategory
 import com.videoshell.app.core.net.DohDns
 import com.videoshell.app.core.tv.LanPushServer
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +60,7 @@ class VideoShellApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         val t0 = System.currentTimeMillis()
         super.onCreate()
+        AppDiagnosticLog.init(this)
         repository = ShellRepository(AppDatabase.getInstance(this))
         siteStore = AiSiteStore(this)
         val dispatcher = Dispatcher().apply {

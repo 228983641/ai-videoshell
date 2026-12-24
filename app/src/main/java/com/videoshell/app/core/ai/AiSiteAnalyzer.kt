@@ -1,6 +1,8 @@
 package com.videoshell.app.core.ai
 
 import android.content.Context
+import com.videoshell.app.core.log.AppDiagnosticLog
+import com.videoshell.app.core.log.LogCategory
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -229,6 +231,30 @@ object AiSiteAnalyzer {
             val status = packet.optInt("status", 0)
             val apiCount = packet.optJSONArray("apiCandidates")?.length() ?: 0
             val anchorCount = packet.optJSONArray("homeCardAnchors")?.length() ?: 0
+            val macCmsAutoUrl = packet.optString("macCmsAutoUrl").trim()
+
+            AppDiagnosticLog.i(
+                LogCategory.ONBOARD,
+                host.ifBlank { url },
+                "开始特征识别：HTTP=$status, API候选=$apiCount, 卡片锚点=$anchorCount, WebView=${packet.optBoolean("usedHiddenWebView")}",
+                detail = "url=$url title=${packet.optString("title")} macCmsAuto=$macCmsAutoUrl"
+            )
+
+            // 0 费用福利：若自动探测到标准苹果CMS接口（即使返回 text/html 头），直接免 AI 额度转标准 MACCMS_JSON！
+            if (macCmsAutoUrl.startsWith("http")) {
+                val cand = ExtractedSiteCandidate(
+                    url = macCmsAutoUrl,
+                    label = packet.optString("title").replace(Regex("[-_|—].*$"), "").trim().take(12).ifBlank { host.removePrefix("www.") },
+                    isMacCmsApi = true,
+                    alreadyExists = false
+                )
+                val macRes = smartOnboardCandidate(cand, client, store, appContext)
+                if (macRes.success) {
+                    AppDiagnosticLog.i(LogCategory.ONBOARD, host, "0费用自动命中标准MacCMS接口并入库", detail = macCmsAutoUrl, faultType = "OK")
+                    return macRes
+                }
+            }
+
             // 0 费用连通性预检硬门禁：服务器超时/断连/停服/5xx 且 WebView 也未抓到任何内容时，绝不白白调用用户 AI 额度
             if (apiCount == 0 && anchorCount == 0) {
                 val netErr = packet.optString("networkError").ifBlank {
@@ -240,6 +266,13 @@ object AiSiteAnalyzer {
                         else -> "页面为空壳或需新版浏览器内核渲染"
                     }
                 }
+                AppDiagnosticLog.w(
+                    LogCategory.ONBOARD,
+                    host.ifBlank { url },
+                    "预检拦截（未花AI额度）：$netErr",
+                    detail = "url=$url status=$status usedWebView=${packet.optBoolean("usedHiddenWebView")}",
+                    faultType = if (status == 200) "APP_PARSER" else "SITE_NET"
+                )
                 return OnboardResult(
                     success = false,
                     homeCount = 0,
@@ -247,6 +280,12 @@ object AiSiteAnalyzer {
                 )
             }
             val schema = callLlm(packet, cfg, client)
+            AppDiagnosticLog.i(
+                LogCategory.ONBOARD,
+                host.ifBlank { url },
+                "AI 生成规则完成：mode=${schema.optString("mode")} sel=${schema.optJSONObject("homeList")?.optString("itemSelector")}",
+                detail = schema.toString().take(500)
+            )
 
             // 手机本机立即实跑验真（带隐藏 WebView 兜底上下文）
             var runner = AiSiteRunner(schema, client, appContext)
@@ -258,6 +297,12 @@ object AiSiteAnalyzer {
                 val bestAnchor = if (anchors != null && anchors.length() > 0) anchors.optJSONObject(0) else null
                 val fallbackSel = bestAnchor?.optString("selector").orEmpty()
                 if (fallbackSel.isNotBlank()) {
+                    AppDiagnosticLog.w(
+                        LogCategory.ONBOARD,
+                        host,
+                        "AI选择器仅抓到${cards.size}部，启用特征包最优选择器自愈：$fallbackSel",
+                        faultType = "AI_SCHEMA"
+                    )
                     val hl = schema.optJSONObject("homeList") ?: JSONObject().also { schema.put("homeList", it) }
                     val usedWv = packet.optBoolean("usedHiddenWebView")
                     hl.put("mode", if (usedWv) "WEBVIEW_SNIFF" else "HTML_CSS")
@@ -273,12 +318,33 @@ object AiSiteAnalyzer {
             }
 
             if (cards.size < 2) {
+                AppDiagnosticLog.e(
+                    LogCategory.ONBOARD,
+                    host.ifBlank { url },
+                    "建源失败：本机实跑仅抓到 ${cards.size} 部影片",
+                    detail = "mode=${schema.optString("mode")} anchors=$anchorCount apis=$apiCount",
+                    faultType = "AI_SCHEMA"
+                )
                 return OnboardResult(false, homeCount = cards.size, message = "AI 规则本机验真仅抓到 ${cards.size} 部影片，该站可能受强反爬或需登录")
             }
+
+            // 顺手验真第 1 部影片的详情与线路（提前记录播放解析可行性到诊断日志）
+            val probeDetail = runCatching { runner.fetchDetail(cards.first()) }.getOrNull()
+            val probeSrcCount = probeDetail?.sources?.size ?: 0
+            val probeEpCount = probeDetail?.sources?.firstOrNull()?.episodes?.size ?: 0
             val saved = store.saveSiteSchema(schema)
+            AppDiagnosticLog.i(
+                LogCategory.ONBOARD,
+                saved.name,
+                "建源入库成功：首页${cards.size}部，首片《${cards.first().title}》识别到${probeSrcCount}条线路/${probeEpCount}集",
+                detail = "detailUrl=${cards.first().detailUrl} mode=${schema.optString("mode")}",
+                faultType = if (probeSrcCount > 0) "OK" else "APP_PARSER"
+            )
             val tipMode = if (packet.optBoolean("usedHiddenWebView")) "（已自动启用隐藏 WebView 攻克 JS 渲染/签名）" else ""
-            OnboardResult(true, site = saved, homeCount = cards.size, message = "接入成功！「${saved.name}」已抓到 ${cards.size} 部影片并加入首页$tipMode")
+            val playTip = if (probeSrcCount > 0) "，首片已识别 ${probeSrcCount} 线路/${probeEpCount} 集" else "（播放时将自动启用两跳抓流/WebView 嗅探）"
+            OnboardResult(true, site = saved, homeCount = cards.size, message = "接入成功！「${saved.name}」已抓到 ${cards.size} 部影片$playTip$tipMode")
         }.getOrElse { e ->
+            AppDiagnosticLog.e(LogCategory.ONBOARD, rawUrl.take(40), "建源异常：${e.message}", faultType = "APP_PARSER")
             OnboardResult(false, message = "解析失败：${e.message}")
         }
     }
@@ -309,8 +375,9 @@ object AiSiteAnalyzer {
             }
         }
 
-        // 探测常见公开 JSON API（覆盖现代 SPA 站如 247kan / zip0 / MacCMS）
+        // 探测常见公开 JSON API（覆盖现代 SPA 站如 247kan / zip0 / MacCMS，不挑 Content-Type）
         val apis = JSONArray()
+        var macCmsAutoUrl = ""
         runCatching {
             val uri = URI.create(finalUrl)
             val origin = "${uri.scheme}://${uri.authority}"
@@ -324,15 +391,17 @@ object AiSiteAnalyzer {
                     val r = Request.Builder().url(pUrl).header("User-Agent", UA).header("Referer", "$origin/").build()
                     client.newCall(r).execute().use { resp ->
                         val ct = resp.header("Content-Type").orEmpty().lowercase()
-                        if (resp.code == 200 && ct.contains("json")) {
-                            val txt = resp.body?.string().orEmpty()
-                            if (txt.length > 30) {
-                                apis.put(JSONObject().apply {
-                                    put("url", pUrl)
-                                    put("method", "GET")
-                                    put("sample", txt.take(900))
-                                })
+                        val txt = if (resp.code == 200) resp.body?.string().orEmpty().trim() else ""
+                        val looksJson = txt.startsWith("{") || txt.startsWith("[")
+                        if (resp.code == 200 && (ct.contains("json") || looksJson) && txt.length > 30) {
+                            if (pUrl.contains("api.php/provide/vod") && txt.contains("vod_name")) {
+                                macCmsAutoUrl = "$origin/api.php/provide/vod/"
                             }
+                            apis.put(JSONObject().apply {
+                                put("url", pUrl)
+                                put("method", "GET")
+                                put("sample", txt.take(900))
+                            })
                         }
                     }
                 }
@@ -367,6 +436,7 @@ object AiSiteAnalyzer {
             put("networkError", networkError)
             put("title", doc.title().take(60))
             put("usedHiddenWebView", usedHiddenWebView)
+            put("macCmsAutoUrl", macCmsAutoUrl)
             put("apiCandidates", apis)
             put("homeCardAnchors", anchors)
         }
@@ -389,11 +459,11 @@ object AiSiteAnalyzer {
 
     private fun extractCardAnchors(doc: org.jsoup.nodes.Document): JSONArray {
         val groups = LinkedHashMap<String, MutableList<org.jsoup.nodes.Element>>()
-        for (el in doc.select("a[href], li, article, div")) {
+        for (el in doc.select("a[href], li, article, figure, div")) {
             if (el.closest("nav, header, footer") != null) continue
-            // 仅保留叶子级卡片容器（内部链接数 <= 4），过滤掉包裹整页内容的大容器 div
+            // 放宽卡片容器内部链接数至 1..8（兼容含海报+标题+主演+分类+播放键的 MacCMS/首涂/海螺卡片）
             val linkCount = if (el.tagName().equals("a", true)) 1 else el.select("a[href]").size
-            if (linkCount == 0 || linkCount > 4) continue
+            if (linkCount == 0 || linkCount > 8) continue
             val a = if (el.tagName().equals("a", true)) el else el.selectFirst("a[href]") ?: continue
             val img = el.selectFirst("img")
             val poster = (img?.let { extractPoster(it) }.orEmpty()).ifBlank { extractBgPoster(el) }

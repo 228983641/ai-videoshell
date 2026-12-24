@@ -2,6 +2,8 @@ package com.videoshell.app.core.ai
 
 import android.content.Context
 import android.util.Base64
+import com.videoshell.app.core.log.AppDiagnosticLog
+import com.videoshell.app.core.log.LogCategory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -925,7 +927,72 @@ class AiSiteRunner(
                     }
                 }
             }
-            // 若直连未抓到线路且存在隐藏 WebView 环境，自动用隐藏 WebView 渲染抓流（兼容 souju3.com 等前端签名站）
+            // 通用两跳选集自动识别（覆盖 80%+ 苹果CMS/首涂/海螺/短剧等两跳 HTML 影视站：详情页 -> /vodplay/ 等播放页选集）
+            if (sources.isEmpty() && body.isNotBlank()) {
+                runCatching {
+                    val dDoc = Jsoup.parse(body, url)
+                    val playlistSelectors = listOf(
+                        ".module-play-list-content",
+                        ".module-play-list",
+                        ".stui-content__playlist",
+                        ".myui-content__list",
+                        ".fed-play-item",
+                        ".playlist",
+                        ".play-list",
+                        "ul[class*=play]",
+                        "div[class*=play-list]",
+                        "div[class*=episode]"
+                    )
+                    val seenGroupUrls = HashSet<String>()
+                    var groupIdx = 0
+                    for (sel in playlistSelectors) {
+                        val containers = dDoc.select(sel)
+                        for (box in containers) {
+                            val links = box.select("a[href]")
+                            val eps = mutableListOf<EpisodeItem>()
+                            val seenEp = HashSet<String>()
+                            for (a in links) {
+                                val href = a.absUrl("href").trim()
+                                if (!href.startsWith("http") || href == url || href.contains("javascript:") || !seenEp.add(href)) continue
+                                val txt = a.text().trim().ifBlank { a.attr("title").trim() }.ifBlank { "第${eps.size + 1}集" }
+                                if (txt.length > 24) continue
+                                eps.add(EpisodeItem("${eps.size + 1}", txt, href, "html_play"))
+                            }
+                            if (eps.isNotEmpty() && seenGroupUrls.add(eps.first().playUrl)) {
+                                groupIdx++
+                                sources.add(SourceGroup("线路$groupIdx", eps))
+                            }
+                        }
+                        if (sources.isNotEmpty()) break
+                    }
+                    // 兜底：若没有标准容器类，直接扫描页面内所有 /vodplay/ /play/ /watch 链接
+                    if (sources.isEmpty()) {
+                        val playLinkRe = Regex("(/vodplay/|/play/|/watch/|/ep/|/episode/)", RegexOption.IGNORE_CASE)
+                        val eps = mutableListOf<EpisodeItem>()
+                        val seenEp = HashSet<String>()
+                        for (a in dDoc.select("a[href]")) {
+                            if (a.closest("nav, header, footer") != null) continue
+                            val href = a.absUrl("href").trim()
+                            if (!href.startsWith("http") || !playLinkRe.containsMatchIn(href) || !seenEp.add(href)) continue
+                            val txt = a.text().trim().ifBlank { "第${eps.size + 1}集" }.take(20)
+                            eps.add(EpisodeItem("${eps.size + 1}", txt, href, "html_play"))
+                            if (eps.size >= 120) break
+                        }
+                        if (eps.isNotEmpty()) {
+                            sources.add(SourceGroup("网页播放线", eps))
+                        }
+                    }
+                    if (sources.isNotEmpty()) {
+                        AppDiagnosticLog.i(
+                            LogCategory.DETAIL,
+                            siteId,
+                            "两跳选集识别成功：《${card.title}》共 ${sources.size} 条线路/${sources.first().episodes.size} 集",
+                            detail = "detailUrl=$url ep0=${sources.first().episodes.first().playUrl}"
+                        )
+                    }
+                }
+            }
+            // 若直连与两跳选集均未抓到线路且存在隐藏 WebView 环境，自动用隐藏 WebView 渲染抓流（兼容 souju3.com 等前端签名站）
             if (sources.isEmpty() && appContext != null && url.startsWith("http")) {
                 val captured = runBlocking { HiddenWebViewBridge.capture(appContext, url, timeoutMs = 9500L) }
                 if (captured.capturedMediaUrls.isNotEmpty()) {
@@ -936,6 +1003,14 @@ class AiSiteRunner(
                                 EpisodeItem("${idx + 1}", "线路${idx + 1}", mUrl, "webview")
                             }
                         )
+                    )
+                } else {
+                    AppDiagnosticLog.w(
+                        LogCategory.DETAIL,
+                        siteId,
+                        "详情页未识别到直连流或选集链接：《${card.title}》",
+                        detail = "detailUrl=$url httpCode=$code htmlLen=${body.length}",
+                        faultType = "APP_PARSER"
                     )
                 }
             }
@@ -1137,6 +1212,57 @@ class AiSiteRunner(
                         }
                     }
                 }
+            }
+        }
+
+        // 通用两跳播放页解析：当 ep.playUrl 是网页播放页（如 /vodplay/123-1-1.html）而非直连流时，
+        // 先极速 HTTP 提取 player_aaaa（支持 0/1/2 三种加密）或 .m3u8/.mp4 正则，失败再用隐藏 WebView 嗅探播放页真实流！
+        if (apiTpl.isBlank() && streamUrl.startsWith("http") && !DIRECT_MEDIA_RE.containsMatchIn(streamUrl)) {
+            val playPageUrl = streamUrl
+            var extracted = ""
+            runCatching {
+                val (pCode, pBody) = httpGetRaw(playPageUrl)
+                if (pCode in 200..299 && pBody.isNotBlank()) {
+                    PLAYER_AAAA_RE.find(pBody)?.groupValues?.getOrNull(1)?.let { jsonStr ->
+                        runCatching {
+                            val p = JSONObject(jsonStr)
+                            var rawU = p.optString("url")
+                            when (p.optInt("encrypt", 0)) {
+                                1 -> rawU = URLDecoder.decode(rawU, "UTF-8")
+                                2 -> rawU = URLDecoder.decode(String(Base64.decode(rawU, Base64.DEFAULT)), "UTF-8")
+                            }
+                            if (rawU.startsWith("http") && DIRECT_MEDIA_RE.containsMatchIn(rawU)) {
+                                extracted = rawU
+                                AppDiagnosticLog.i(LogCategory.PLAY, siteId, "两跳播放页 player_aaaa 解流成功", detail = extracted.take(100))
+                            }
+                        }
+                    }
+                    if (extracted.isBlank()) {
+                        M3U8_RE.find(pBody)?.value?.replace("\\/", "/")?.let { hit ->
+                            extracted = hit
+                            AppDiagnosticLog.i(LogCategory.PLAY, siteId, "两跳播放页正则提取 .m3u8 成功", detail = extracted.take(100))
+                        }
+                    }
+                }
+            }
+            if (extracted.isBlank() && appContext != null) {
+                val captured = runBlocking { HiddenWebViewBridge.capture(appContext, playPageUrl, timeoutMs = 9500L) }
+                val sniffed = captured.capturedMediaUrls.firstOrNull { it.startsWith("http") }
+                if (!sniffed.isNullOrBlank()) {
+                    extracted = sniffed
+                    AppDiagnosticLog.i(LogCategory.PLAY, siteId, "两跳播放页 WebView 嗅探成功", detail = extracted.take(100))
+                } else {
+                    AppDiagnosticLog.w(
+                        LogCategory.PLAY,
+                        siteId,
+                        "两跳播放页未能解析出视频流",
+                        detail = "playPageUrl=$playPageUrl capturedApis=${captured.capturedApis.size}",
+                        faultType = "APP_PARSER"
+                    )
+                }
+            }
+            if (extracted.isNotBlank()) {
+                streamUrl = extracted
             }
         }
 

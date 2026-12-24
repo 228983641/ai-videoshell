@@ -72,6 +72,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.videoshell.app.VideoShellApp
+import com.videoshell.app.core.log.AppDiagnosticLog
+import com.videoshell.app.core.log.LogCategory
+import com.videoshell.app.core.log.LogLevel
 import com.videoshell.app.core.tv.QrCodeGenerator
 import com.videoshell.app.ui.theme.CinemaAmber
 import com.videoshell.app.ui.theme.CinemaCard
@@ -104,9 +107,12 @@ fun SettingsScreen(app: VideoShellApp) {
     val autoSkipIntroOutro by app.siteStore.autoSkipIntroOutro.collectAsState()
     val watermarkOcrEnabled by app.siteStore.watermarkOcrEnabled.collectAsState()
     val watermarkKeywords by app.siteStore.watermarkKeywords.collectAsState()
+    val diagLogs by AppDiagnosticLog.entries.collectAsState()
 
     var showWatermarkKeywordsDialog by remember { mutableStateOf(false) }
     var newWatermarkKeyword by remember { mutableStateOf("") }
+    var showDiagLogDialog by remember { mutableStateOf(false) }
+    var diagFilter by remember { mutableStateOf("ALL") }
 
     var initCfg by remember { mutableStateOf(app.siteStore.getApiConfig()) }
     var m3u8FilterOn by remember { mutableStateOf(app.m3u8AdFilterEnabled) }
@@ -404,6 +410,31 @@ fun SettingsScreen(app: VideoShellApp) {
                     checked = incognitoMode,
                     onCheckedChange = { app.siteStore.setIncognitoMode(it) }
                 )
+            }
+        }
+
+        // 分组 3.5：全链路诊断日志（建源识别 / 详情解析 / 播放错误 / 自愈 / OCR 水印全记录）
+        item {
+            val errCount = remember(diagLogs) { diagLogs.count { it.level == LogLevel.ERROR } }
+            val warnCount = remember(diagLogs) { diagLogs.count { it.level == LogLevel.WARN } }
+            SettingsGroup(title = "诊断与全链路日志") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showDiagLogDialog = true }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("全链路运行与建源日志", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = CinemaWhite)
+                        Text(
+                            "共 ${diagLogs.size} 条记录（异常 $errCount · 警告 $warnCount）· 区分 AI 规则 / 软件解析 / 站点故障，支持一键复制导出",
+                            fontSize = 12.sp,
+                            color = if (errCount > 0) CinemaCoral else CinemaSilver
+                        )
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = CinemaSilver)
+                }
             }
         }
 
@@ -1048,6 +1079,138 @@ fun SettingsScreen(app: VideoShellApp) {
             confirmButton = {
                 TextButton(onClick = { showWatermarkKeywordsDialog = false }) {
                     Text("完成", color = CinemaCoral, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+
+    if (showDiagLogDialog) {
+        val timeFmt = remember { java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.CHINA) }
+        val filteredLogs = remember(diagLogs, diagFilter) {
+            when (diagFilter) {
+                "ERR" -> diagLogs.filter { it.level != LogLevel.INFO }
+                "ONBOARD" -> diagLogs.filter { it.category == LogCategory.ONBOARD }
+                "PLAY" -> diagLogs.filter { it.category == LogCategory.DETAIL || it.category == LogCategory.PLAY }
+                "HEAL" -> diagLogs.filter { it.category == LogCategory.SELF_HEAL || it.category == LogCategory.OCR }
+                else -> diagLogs
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { showDiagLogDialog = false },
+            containerColor = CinemaCard,
+            titleContentColor = CinemaWhite,
+            textContentColor = CinemaSilver,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("全链路诊断日志（${filteredLogs.size}）", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = CinemaCoral,
+                            modifier = Modifier.clickable {
+                                val report = AppDiagnosticLog.exportDiagnosticReport()
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("AI影壳诊断日志", report))
+                                statusTip = "已复制完整诊断报告（含按站异常归因 + 最近200条流水）到剪贴板"
+                            }
+                        ) {
+                            Text("复制报告", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = CinemaElevated,
+                            modifier = Modifier.clickable {
+                                AppDiagnosticLog.clear()
+                                statusTip = "诊断日志已清空"
+                            }
+                        ) {
+                            Text("清空", color = CinemaSilver, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                        }
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            "ALL" to "全部",
+                            "ERR" to "仅异常/警告",
+                            "ONBOARD" to "建源识别",
+                            "PLAY" to "详情与播放",
+                            "HEAL" to "自愈/OCR"
+                        ).forEach { (key, label) ->
+                            val sel = diagFilter == key
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (sel) CinemaCoral else CinemaElevated,
+                                modifier = Modifier.clickable { diagFilter = key }
+                            ) {
+                                Text(
+                                    label,
+                                    color = if (sel) Color.White else CinemaSilver,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (filteredLogs.isEmpty()) {
+                        Text("暂无此类日志记录", fontSize = 12.sp, color = CinemaSilver, modifier = Modifier.padding(vertical = 20.dp))
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(filteredLogs.take(200)) { log ->
+                                val lvColor = when (log.level) {
+                                    LogLevel.ERROR -> Color(0xFFFCA5A5)
+                                    LogLevel.WARN -> CinemaAmber
+                                    LogLevel.INFO -> CinemaSilver
+                                }
+                                val faultLabel = when (log.faultType) {
+                                    "AI_SCHEMA" -> "🤖AI规则"
+                                    "APP_PARSER" -> "🔧软件解析"
+                                    "SITE_NET" -> "🌐站点/反爬"
+                                    "OK" -> "✅正常"
+                                    else -> ""
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = CinemaElevated,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = "${timeFmt.format(java.util.Date(log.ts))} [${log.category.label}] ${log.site} $faultLabel",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = lvColor
+                                        )
+                                        Text(log.message, fontSize = 12.sp, color = CinemaWhite)
+                                        if (log.detail.isNotBlank()) {
+                                            Text(
+                                                log.detail,
+                                                fontSize = 10.sp,
+                                                color = CinemaSilver.copy(alpha = 0.8f),
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDiagLogDialog = false }) {
+                    Text("关闭", color = CinemaCoral, fontWeight = FontWeight.Bold)
                 }
             }
         )

@@ -138,6 +138,8 @@ import com.videoshell.app.core.ai.SkipConfig
 import com.videoshell.app.core.ai.StoredSite
 import com.videoshell.app.core.ai.VodCard
 import com.videoshell.app.core.ai.VodDetail
+import com.videoshell.app.core.log.AppDiagnosticLog
+import com.videoshell.app.core.log.LogCategory
 import com.videoshell.app.core.player.AdFilteringHlsParserFactory
 import com.videoshell.app.core.player.DetectedSkipPoint
 import com.videoshell.app.core.player.IntroOutroDetector
@@ -436,6 +438,13 @@ fun VodPlayerScreen(
                         prepareStartMs = 0L
                         val sUrl = currentStream?.streamUrl.orEmpty()
                         app.siteStore.recordRealVideoStartup(activeSite.id, startupMs, sUrl)
+                        AppDiagnosticLog.i(
+                            LogCategory.PLAY,
+                            activeSite.name,
+                            "起播成功：《${activeCard.title}》耗时 ${startupMs}ms",
+                            detail = sUrl.take(120),
+                            faultType = "OK"
+                        )
                     }
                     if (pendingSeekMs > 0L) {
                         val seekTarget = pendingSeekMs
@@ -478,6 +487,13 @@ fun VodPlayerScreen(
 
                     fun runCrossSiteFailover() {
                         // 记录该站点真实播放失败，自动降低其权重沉底（连续失败 5 次自动移入关闭列表）
+                        AppDiagnosticLog.e(
+                            LogCategory.PLAY,
+                            activeSite.name,
+                            "播放出错：《${activeCard.title}》(${error.errorCodeName})",
+                            detail = "streamUrl=${currentStream?.streamUrl?.take(120)}",
+                            faultType = "SITE_NET"
+                        )
                         app.siteStore.recordRealPlayFailure(activeSite.id, error.errorCodeName)
                         // 终极零出错自愈：本站全线异常时，自动在 200ms~1s 内流式搜索其他高速站同名影片并无缝接管播放！
                         val triedSites = autoFailoverTriedSites + activeSite.id
@@ -516,6 +532,11 @@ fun VodPlayerScreen(
                                 }.getOrNull()
                                 if (winner != null) {
                                     val (st, c) = winner
+                                    AppDiagnosticLog.i(
+                                        LogCategory.SELF_HEAL,
+                                        activeSite.name,
+                                        "跨站严格同名秒切成功：→「${st.name}」《${c.title}》"
+                                    )
                                     carryOverPosMs = posMs
                                     carryOverEpIdx = selectedEpIdx
                                     activeSite = st
@@ -547,6 +568,12 @@ fun VodPlayerScreen(
                                     siteId = activeSite.id,
                                     vodId = activeCard.id,
                                     discoveredStreamUrl = freshUrl
+                                )
+                                AppDiagnosticLog.i(
+                                    LogCategory.SELF_HEAL,
+                                    activeSite.name,
+                                    "WebView 重抓自愈成功${if (healedTpl != null) "并更新模板" else ""}",
+                                    detail = "newUrl=${freshUrl.take(100)} tpl=${healedTpl.orEmpty()}"
                                 )
                                 val baseStream = currentStream
                                 val ep = baseStream?.episode ?: detail?.sources?.getOrNull(selectedSourceIdx)?.episodes?.getOrNull(selectedEpIdx)
@@ -725,6 +752,7 @@ fun VodPlayerScreen(
         val res0 = VideoWatermarkOcrGuard.auditCurrentFrame(playerViewRef, keywords)
         if (res0?.hasAdWatermark == true) {
             app.siteStore.recordWatermarkAudit(activeSite.id, hasAd = true, matchedTag = res0.matchedTag)
+            AppDiagnosticLog.w(LogCategory.OCR, activeSite.name, "片头检出广告水印「${res0.matchedTag}」，已降权标注", detail = res0.rawSnippet)
             hudText = "已识别此源含「${res0.matchedTag}」水印，已自动降权并备注"
             return@LaunchedEffect
         }
