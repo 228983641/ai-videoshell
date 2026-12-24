@@ -1029,9 +1029,21 @@ fun HomeScreen(
                         value = aiInputUrl,
                         onValueChange = { aiInputUrl = it },
                         enabled = !aiAnalyzing,
-                        placeholder = { Text("例如 https://247kan.com/") },
+                        placeholder = { Text("粘贴网址或含网址文本，如 https://247kan.com/") },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
+                        trailingIcon = {
+                            TextButton(
+                                enabled = !aiAnalyzing,
+                                onClick = {
+                                    val cm = app.applicationContext.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(app.applicationContext)?.toString()?.trim().orEmpty()
+                                    if (clip.isNotBlank()) aiInputUrl = clip
+                                }
+                            ) {
+                                Text("粘贴", color = CinemaCoral, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     if (aiAnalyzing) {
@@ -1054,8 +1066,8 @@ fun HomeScreen(
                         statusMsg = null
                         scope.launch {
                             val res = withContext(Dispatchers.IO) {
-                                AiSiteAnalyzer.analyzeAndOnboard(
-                                    rawUrl = aiInputUrl,
+                                AiSiteAnalyzer.smartOnboardRawInput(
+                                    rawInput = aiInputUrl,
                                     client = app.okHttpClient,
                                     store = app.siteStore,
                                     appContext = app.applicationContext

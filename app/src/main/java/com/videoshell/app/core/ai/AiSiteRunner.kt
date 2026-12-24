@@ -1244,6 +1244,32 @@ class AiSiteRunner(
                             AppDiagnosticLog.i(LogCategory.PLAY, siteId, "两跳播放页正则提取 .m3u8 成功", detail = extracted.take(100))
                         }
                     }
+                    // 海洋CMS (OceanCMS) 兼容：提取 var now="https://..."（可能是直链 .m3u8，也可能是第三方播放器页如 vv.jisuzyv.com/play/...）
+                    if (extracted.isBlank()) {
+                        val nowUrl = Regex("""var\s+now\s*=\s*['"](https?://[^'"]+)['"]""", RegexOption.IGNORE_CASE)
+                            .find(pBody)?.groupValues?.getOrNull(1)?.replace("\\/", "/")?.trim().orEmpty()
+                        if (nowUrl.startsWith("http")) {
+                            if (DIRECT_MEDIA_RE.containsMatchIn(nowUrl)) {
+                                extracted = nowUrl
+                                AppDiagnosticLog.i(LogCategory.PLAY, siteId, "两跳播放页 OceanCMS var now 直出流", detail = extracted.take(100))
+                            } else {
+                                // 二级穿透第三方播放页：先尝试 HTTP 正则取 .m3u8，否则交给隐藏 WebView 嗅探该播放页
+                                val (_, nowBody) = runCatching { httpGetRaw(nowUrl) }.getOrDefault(0 to "")
+                                val m3 = M3U8_RE.find(nowBody)?.value?.replace("\\/", "/")
+                                if (!m3.isNullOrBlank()) {
+                                    extracted = m3
+                                    AppDiagnosticLog.i(LogCategory.PLAY, siteId, "OceanCMS 播放器页正则提取 .m3u8 成功", detail = extracted.take(100))
+                                } else if (appContext != null) {
+                                    val cap = runBlocking { HiddenWebViewBridge.capture(appContext, nowUrl, timeoutMs = 9500L) }
+                                    val sn = cap.capturedMediaUrls.firstOrNull { it.startsWith("http") }
+                                    if (!sn.isNullOrBlank()) {
+                                        extracted = sn
+                                        AppDiagnosticLog.i(LogCategory.PLAY, siteId, "OceanCMS 播放器页 WebView 嗅探成功", detail = extracted.take(100))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (extracted.isBlank() && appContext != null) {

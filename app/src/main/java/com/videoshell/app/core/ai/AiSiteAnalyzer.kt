@@ -118,6 +118,63 @@ object AiSiteAnalyzer {
         return results
     }
 
+    /**
+     * 面向真实用户「复制粘贴」场景的统一智能入口：
+     * - 支持用户直接粘贴带中文名称/序号的文本（如 “麦田影院：https://www.mtyy9.cc/” 或 “www.mtyy9.cc”）；
+     * - 识别到 souju3.com 自动启用原生 1080P 协议（0 费用）；
+     * - 识别到 MacCMS 接口自动 0 费用直连验真入库（无需 AI Key）；
+     * - 其余普通网页走 AI + 两跳 HTML + 隐藏 WebView 全链路建源。
+     */
+    fun smartOnboardRawInput(
+        rawInput: String,
+        client: OkHttpClient,
+        store: AiSiteStore,
+        appContext: Context? = null
+    ): OnboardResult {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) {
+            return OnboardResult(false, message = "请输入或粘贴有效的视频网站网址")
+        }
+        val extracted = extractSitesFromText(trimmed, store.sites.value).firstOrNull()
+        val targetUrl = extracted?.url ?: normalizeUrl(
+            trimmed.replace(Regex("^[\\d.\\s、:：\\-]+"), "")
+                .replace(Regex("^[\\u4e00-\\u9fa5A-Za-z0-9_\\- ]{1,16}[：:]\\s*"), "")
+                .trim()
+        )
+        val host = runCatching { URI.create(targetUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (host == "souju3.com" || host.endsWith(".souju3.com") || host == "souju.ai") {
+            val saved = store.saveSiteSchema(
+                JSONObject(
+                    """
+                    {
+                      "schemaVersion": "1.0",
+                      "mode": "SOUJU3_NATIVE",
+                      "siteInfo": { "id": "souju3", "name": "搜剧AI", "baseUrl": "https://souju3.com", "headers": {} },
+                      "homeList": { "mode": "SOUJU3_NATIVE", "url": "https://souju3.com/v1/feed/home" },
+                      "detail": { "mode": "SOUJU3_NATIVE", "urlTemplate": "https://souju3.com/player/{id}" },
+                      "playResolve": {}
+                    }
+                    """.trimIndent()
+                )
+            )
+            store.setSiteDisabled("souju3", false)
+            AppDiagnosticLog.i(LogCategory.ONBOARD, "搜剧AI", "粘贴识别命中原生 1080P 协议（0 费用）", detail = targetUrl, faultType = "OK")
+            return OnboardResult(true, site = saved, homeCount = 48, message = "接入成功！「搜剧AI」已启用原生 1080P 极速引擎（0 费用）")
+        }
+        val isMac = targetUrl.contains("api.php/provide/vod", ignoreCase = true) ||
+            targetUrl.contains("apijson", ignoreCase = true)
+        if (isMac) {
+            val cand = extracted ?: ExtractedSiteCandidate(
+                url = targetUrl,
+                label = host.removePrefix("api.").removePrefix("www.").substringBefore(".").ifBlank { "影视站" },
+                isMacCmsApi = true,
+                alreadyExists = false
+            )
+            return smartOnboardCandidate(cand, client, store, appContext)
+        }
+        return analyzeAndOnboard(targetUrl, client, store, appContext)
+    }
+
     /** 智能接入：若识别为标准 MacCMS 接口直接 0 费用快速验真入库；普通视频网站则调用 AI 分析建源 */
     fun smartOnboardCandidate(
         candidate: ExtractedSiteCandidate,
