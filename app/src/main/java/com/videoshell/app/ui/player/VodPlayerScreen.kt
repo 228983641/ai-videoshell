@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.HighQuality
@@ -67,6 +68,8 @@ import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -77,9 +80,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -1356,6 +1361,20 @@ fun VodPlayerScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        // 人工标注广告/纯净度（全屏与小窗顶栏均一键直达）
+                        val topWmState = siteSpeeds[activeSite.id]?.watermarkState ?: 0
+                        IconButton(onClick = { activeSheet = "watermark" }) {
+                            Icon(
+                                Icons.Default.Flag,
+                                contentDescription = "人工标注",
+                                tint = when (topWmState) {
+                                    1 -> Color(0xFF4ADE80)
+                                    2 -> Color(0xFFF87171)
+                                    else -> Color.White
+                                },
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                         // DLNA 投屏
                         IconButton(onClick = {
                             activeSheet = "dlna"
@@ -1621,7 +1640,7 @@ fun VodPlayerScreen(
                             Text("定时关 ${sleepTimerRemainSec / 60}m", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24), modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
                         }
                     }
-                    // 醒目的端侧 OCR / 人工水印与纯净度标识徽章（点击即可一键循环切换：纯净无广 / 含广告水印 / 清除）
+                    // 醒目的端侧 OCR / 人工水印与纯净度标识徽章（点击直接打开播放页人工标注面板）
                     val activeSpd = siteSpeeds[activeSite.id]
                     val curWmState = activeSpd?.watermarkState ?: 0
                     when (curWmState) {
@@ -1630,13 +1649,10 @@ fun VodPlayerScreen(
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = Color(0xFFEF4444).copy(alpha = 0.22f),
-                                modifier = Modifier.clickable {
-                                    app.siteStore.setManualWatermarkTag(activeSite.id, 1, "纯净无广")
-                                    hudText = "已人工改标「${activeSite.name}」为纯净无广（已提权）"
-                                }
+                                modifier = Modifier.clickable { activeSheet = "watermark" }
                             ) {
                                 Text(
-                                    text = "⚠ $note（点此改标）",
+                                    text = "⚠ $note（点此标注）",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFFFCA5A5),
@@ -1648,13 +1664,10 @@ fun VodPlayerScreen(
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = Color(0xFF22C55E).copy(alpha = 0.20f),
-                                modifier = Modifier.clickable {
-                                    app.siteStore.setManualWatermarkTag(activeSite.id, 2, "人工标有广告")
-                                    hudText = "已人工改标「${activeSite.name}」为含广告（已降权）"
-                                }
+                                modifier = Modifier.clickable { activeSheet = "watermark" }
                             ) {
                                 Text(
-                                    text = "✓ 纯净无广（点此改标）",
+                                    text = "✓ 纯净无广（点此标注）",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFF4ADE80),
@@ -1666,13 +1679,10 @@ fun VodPlayerScreen(
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = CinemaElevated,
-                                modifier = Modifier.clickable {
-                                    app.siteStore.setManualWatermarkTag(activeSite.id, 2, "人工标有广告")
-                                    hudText = "已人工标注「${activeSite.name}」含广告（再点可切纯净无广）"
-                                }
+                                modifier = Modifier.clickable { activeSheet = "watermark" }
                             ) {
                                 Text(
-                                    text = "🏷 标注广告/纯净",
+                                    text = "🏷 人工标注广告/纯净",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = CinemaSilver,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -1839,6 +1849,22 @@ fun VodPlayerScreen(
                             label = "选集",
                             enabled = caps.episodes,
                             onClick = { activeSheet = "episodes" }
+                        )
+                        val barWmState = siteSpeeds[activeSite.id]?.watermarkState ?: 0
+                        CapabilityActionButton(
+                            icon = Icons.Default.Flag,
+                            label = when (barWmState) {
+                                1 -> "已标纯净"
+                                2 -> "已标有广"
+                                else -> "人工标注"
+                            },
+                            enabled = true,
+                            tintOverride = when (barWmState) {
+                                1 -> Color(0xFF4ADE80)
+                                2 -> Color(0xFFF87171)
+                                else -> CinemaAmber
+                            },
+                            onClick = { activeSheet = "watermark" }
                         )
                     }
                 }
@@ -2025,6 +2051,22 @@ fun VodPlayerScreen(
                             label = "选集",
                             enabled = caps.episodes,
                             onClick = { activeSheet = "episodes" }
+                        )
+                        val barWmState = siteSpeeds[activeSite.id]?.watermarkState ?: 0
+                        CapabilityActionButton(
+                            icon = Icons.Default.Flag,
+                            label = when (barWmState) {
+                                1 -> "已标纯净"
+                                2 -> "已标有广"
+                                else -> "人工标注"
+                            },
+                            enabled = true,
+                            tintOverride = when (barWmState) {
+                                1 -> Color(0xFF4ADE80)
+                                2 -> Color(0xFFF87171)
+                                else -> CinemaAmber
+                            },
+                            onClick = { activeSheet = "watermark" }
                         )
                     }
                 }
@@ -2431,6 +2473,143 @@ fun VodPlayerScreen(
                             }
                         }
                     }
+
+                    "watermark" -> {
+                        val curSpd = siteSpeeds[activeSite.id]
+                        val curState = curSpd?.watermarkState ?: 0
+                        val curNote = curSpd?.watermarkNote.orEmpty()
+                        var noteDraft by remember(activeSite.id, activeSheet) {
+                            mutableStateOf(if (curState == 2 && curNote.isNotBlank()) curNote else "")
+                        }
+                        val presets = listOf("含片头广告", "含棋牌水印", "含低俗直播", "含跑马灯广告", "含角标/台标")
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "人工标注片源纯净度",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "当前片源：${activeSite.name}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = when (curState) {
+                                    1 -> Color(0xFF22C55E).copy(alpha = 0.2f)
+                                    2 -> Color(0xFFEF4444).copy(alpha = 0.2f)
+                                    else -> CinemaElevated
+                                }
+                            ) {
+                                Text(
+                                    text = when (curState) {
+                                        1 -> "✓ 当前：纯净无广"
+                                        2 -> "⚠ 当前：${curNote.ifBlank { "含广告" }}"
+                                        else -> "未标注（自动OCR）"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = when (curState) {
+                                        1 -> Color(0xFF4ADE80)
+                                        2 -> Color(0xFFFCA5A5)
+                                        else -> CinemaSilver
+                                    },
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+
+                        // 一键双主操作：纯净提权 / 有广降权
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    app.siteStore.setManualWatermarkTag(activeSite.id, 1, "纯净无广")
+                                    hudText = "✓ 已标注「${activeSite.name}」为纯净无广（自动提权）"
+                                    activeSheet = null
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF16A34A),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("✓ 纯净无广（提权）", fontWeight = FontWeight.Bold)
+                            }
+                            Button(
+                                onClick = {
+                                    val finalNote = noteDraft.trim().ifBlank { "人工标有广告" }
+                                    app.siteStore.setManualWatermarkTag(activeSite.id, 2, finalNote)
+                                    hudText = "⚠ 已标注「${activeSite.name}」：$finalNote（自动降权）"
+                                    activeSheet = null
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFFDC2626),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("⚠ 标为有广告（降权）", fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        Text(
+                            text = "快捷选择广告类型（点击即填入备注，再点红钮生效）：",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            presets.forEach { preset ->
+                                FilterChip(
+                                    selected = noteDraft == preset,
+                                    onClick = { noteDraft = preset },
+                                    label = { Text(preset) }
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = noteDraft,
+                            onValueChange = { noteDraft = it },
+                            label = { Text("自定义广告备注（可选）") },
+                            placeholder = { Text("如：开元棋牌 / 片头15秒广告 / 底部跑马灯") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "标注后实时生效，首页与换源排序自动同步",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (curState != 0) {
+                                TextButton(onClick = {
+                                    app.siteStore.setManualWatermarkTag(activeSite.id, 0, "")
+                                    hudText = "已清除「${activeSite.name}」的人工标注"
+                                    activeSheet = null
+                                }) {
+                                    Text("清除标注", color = CinemaCoral)
+                                }
+                            }
+                        }
+                    }
                 }
                 Spacer(modifier = Modifier.height(20.dp))
             }
@@ -2443,9 +2622,14 @@ private fun CapabilityActionButton(
     icon: ImageVector,
     label: String,
     enabled: Boolean,
+    tintOverride: Color? = null,
     onClick: () -> Unit
 ) {
-    val tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+    val tint = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+        tintOverride != null -> tintOverride
+        else -> MaterialTheme.colorScheme.primary
+    }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
