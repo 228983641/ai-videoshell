@@ -953,7 +953,8 @@ class AiSiteRunner(
                             val seenEp = HashSet<String>()
                             for (a in links) {
                                 val href = a.absUrl("href").trim()
-                                if (!href.startsWith("http") || href == url || href.contains("javascript:") || !seenEp.add(href)) continue
+                                // 过滤同页 # 锚点（如 MuteFun 的 #video-3078-source-2 线路切换 Tab）
+                                if (!href.startsWith("http") || href == url || href.substringBefore("#") == url.substringBefore("#") || href.contains("javascript:") || !seenEp.add(href)) continue
                                 val txt = a.text().trim().ifBlank { a.attr("title").trim() }.ifBlank { "第${eps.size + 1}集" }
                                 if (txt.length > 24) continue
                                 eps.add(EpisodeItem("${eps.size + 1}", txt, href, "html_play"))
@@ -965,9 +966,9 @@ class AiSiteRunner(
                         }
                         if (sources.isNotEmpty()) break
                     }
-                    // 兜底：若没有标准容器类，直接扫描页面内所有 /vodplay/ /play/ /watch 链接
+                    // 兜底：若没有标准容器类，直接扫描页面内所有 /vodplay/ /play/ /watch /bofang /kan 或数字-数字播放链接
                     if (sources.isEmpty()) {
-                        val playLinkRe = Regex("(/vodplay/|/play/|/watch/|/ep/|/episode/)", RegexOption.IGNORE_CASE)
+                        val playLinkRe = Regex("(/vodplay/|/play/|/watch/|/ep/|/episode/|/bofang/|/kan/|/\\d+-\\d+-\\d+)", RegexOption.IGNORE_CASE)
                         val eps = mutableListOf<EpisodeItem>()
                         val seenEp = HashSet<String>()
                         for (a in dDoc.select("a[href]")) {
@@ -1297,7 +1298,12 @@ class AiSiteRunner(
         val rb = Request.Builder().url(url)
         headers.forEach { (k, v) -> rb.header(k, v) }
         client.newCall(rb.build()).execute().use { resp ->
-            return resp.code to resp.body?.string().orEmpty()
+            val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+            val ct = resp.header("Content-Type").orEmpty()
+            val headProbe = String(rawBytes, 0, minOf(rawBytes.size, 1500), Charsets.ISO_8859_1).lowercase()
+            val isGbk = ct.contains("gb", true) || headProbe.contains("charset=gb") || headProbe.contains("charset=\"gb")
+            val text = if (isGbk) String(rawBytes, java.nio.charset.Charset.forName("GB18030")) else String(rawBytes, Charsets.UTF_8)
+            return resp.code to text
         }
     }
 

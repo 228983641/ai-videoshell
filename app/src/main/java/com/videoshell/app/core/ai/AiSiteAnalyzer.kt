@@ -21,7 +21,8 @@ object AiSiteAnalyzer {
     private const val UA = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private val PLACEHOLDER_RE = Regex("(loading|nopic|default|blank|placeholder|\\.gif$|^data:image/)", RegexOption.IGNORE_CASE)
-    private val VOD_HREF_RE = Regex("(/vod|/detail|/watch|/player|/movie|/tv|/video|/play|/drama|/\\d+\\.html)", RegexOption.IGNORE_CASE)
+    private val NON_VOD_HREF_RE = Regex("(/vodtype|/sortlist|/type/|/list/|/news/|/article/|/actor/|/star/|/topic/|/label/|/search|/user/|/login|/register|/about|/help|/app)", RegexOption.IGNORE_CASE)
+    private val VOD_HREF_RE = Regex("(/voddetail|/vod|/detail|/watch|/player|/movie|/tv|/video|/play|/drama|/anime|/bangumi|/shipin|/[a-z]{2,12}/\\d+(/|\\.html|$)|/\\d+\\.html)", RegexOption.IGNORE_CASE)
 
     private const val SYSTEM_PROMPT = """
 你是资深视频站点逆向分析器。输入是一份经过脱水的站点特征包（<8KB）。
@@ -364,7 +365,11 @@ object AiSiteAnalyzer {
             client.newCall(req).execute().use { resp ->
                 status = resp.code
                 finalUrl = resp.request.url.toString()
-                html = resp.body?.string().orEmpty()
+                val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+                val ctHeader = resp.header("Content-Type").orEmpty()
+                val headProbe = String(rawBytes, 0, minOf(rawBytes.size, 1500), Charsets.ISO_8859_1).lowercase()
+                val isGbk = ctHeader.contains("gb", true) || headProbe.contains("charset=gb") || headProbe.contains("charset=\"gb")
+                html = if (isGbk) String(rawBytes, java.nio.charset.Charset.forName("GB18030")) else String(rawBytes, Charsets.UTF_8)
             }
         }.onFailure { e ->
             networkError = when (e) {
@@ -443,16 +448,21 @@ object AiSiteAnalyzer {
     }
 
     private val SAFE_CLASS_RE = Regex("^[a-zA-Z_-][a-zA-Z0-9_-]{1,32}$")
+    // 过滤 styled-components / CSS-Module 每次 SSR 随机变化的哈希类名（如 sc-jdPPkg / css-1a2b3c）
+    private val HASH_CLASS_RE = Regex("^(sc-[a-zA-Z0-9]{4,}|css-[a-zA-Z0-9]{4,}|[a-zA-Z]{1,3}[A-Z][a-zA-Z0-9]{5,})$")
     private val BG_URL_RE = Regex("""url\(['"]?(https?://[^'")\s]+|/[^'")\s]+)['"]?\)""", RegexOption.IGNORE_CASE)
+
+    private fun isStableClass(cls: String): Boolean =
+        SAFE_CLASS_RE.matches(cls) && !HASH_CLASS_RE.matches(cls)
 
     private fun buildSafeSelector(el: org.jsoup.nodes.Element): String {
         val tag = el.tagName().lowercase()
-        val safeClasses = el.classNames().filter { SAFE_CLASS_RE.matches(it) }.take(2)
+        val safeClasses = el.classNames().filter { isStableClass(it) }.take(2)
         val selfSel = if (safeClasses.isNotEmpty()) "$tag.${safeClasses.joinToString(".")}" else tag
         val parent = el.parent()
         val pTag = parent?.tagName()?.lowercase().orEmpty()
         return if (pTag.isNotBlank() && pTag != "#root" && pTag != "body" && pTag != "html") {
-            val pClass = parent?.classNames()?.firstOrNull { SAFE_CLASS_RE.matches(it) }
+            val pClass = parent?.classNames()?.firstOrNull { isStableClass(it) }
             if (!pClass.isNullOrBlank()) "$pTag.$pClass > $selfSel" else "$pTag > $selfSel"
         } else selfSel
     }
@@ -465,6 +475,8 @@ object AiSiteAnalyzer {
             val linkCount = if (el.tagName().equals("a", true)) 1 else el.select("a[href]").size
             if (linkCount == 0 || linkCount > 8) continue
             val a = if (el.tagName().equals("a", true)) el else el.selectFirst("a[href]") ?: continue
+            val rawHref = a.absUrl("href").trim()
+            if (rawHref.isBlank() || NON_VOD_HREF_RE.containsMatchIn(rawHref)) continue
             val img = el.selectFirst("img")
             val poster = (img?.let { extractPoster(it) }.orEmpty()).ifBlank { extractBgPoster(el) }
             if (poster.isBlank()) continue
