@@ -3,6 +3,12 @@ package com.videoshell.app.ui.settings
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -130,6 +136,79 @@ fun SettingsScreen(app: VideoShellApp) {
 
     var showImportDialog by remember { mutableStateOf(false) }
     var importJsonText by remember { mutableStateOf("") }
+
+    // 导出为本地 .json 文件（SAF 系统文件保存器，无字数限制、无需存储权限）
+    val exportBackupFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = app.siteStore.exportAllSitesJson()
+                    context.contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(json.toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    } ?: error("无法打开目标文件写入流")
+                    sites.size
+                }
+            }
+            statusTip = res.fold(
+                onSuccess = { n -> "已将全部 $n 个片源保存为 JSON 文件（无字数截断）" },
+                onFailure = { e -> "导出文件失败：${e.message}" }
+            )
+        }
+    }
+
+    // 从本地 .json 备份文件一键恢复（支持从下载目录 / 微信接收文件直接选取）
+    val importBackupFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                    if (raw.isBlank()) error("所选文件内容为空")
+                    app.siteStore.importAllSitesJson(raw)
+                }
+            }
+            statusTip = res.fold(
+                onSuccess = { n -> "已从备份文件成功恢复 $n 个影视片源" },
+                onFailure = { e -> "导入备份失败：${e.message}" }
+            )
+        }
+    }
+
+    fun shareBackupJsonFile() {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val exportDir = File(context.cacheDir, "exports").apply { if (!exists()) mkdirs() }
+                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+                    val outFile = File(exportDir, "ai_videoshell_sites_$stamp.json")
+                    outFile.writeText(app.siteStore.exportAllSitesJson(), Charsets.UTF_8)
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                }
+            }
+            res.onSuccess { uri ->
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/json"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "AI影壳片源备份（${sites.size}个站点）")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(shareIntent, "分享片源备份文件（微信 / QQ / 网盘 / 换机）"))
+                    statusTip = "已生成备份文件（${sites.size} 个站点），请选择分享方式"
+                }.onFailure { e ->
+                    statusTip = "调起系统分享失败：${e.message}"
+                }
+            }.onFailure { e ->
+                statusTip = "生成分享文件失败：${e.message}"
+            }
+        }
+    }
 
     // 批量导入网站文件 → 自动识别网址 → 全选/单选 → 批量发送 AI 解析状态
     var showBatchSiteDialog by remember { mutableStateOf(false) }
@@ -440,39 +519,74 @@ fun SettingsScreen(app: VideoShellApp) {
             }
         }
 
-        // 分组 4：数据备份与恢复
+        // 分组 4：数据备份与恢复（支持导出 .json 文件 / 直接分享文件 / 选文件导入，彻底告别剪贴板字数截断）
         item {
-            SettingsGroup(title = "片源备份（换机免重花 AI 额度）") {
-                Row(
+            SettingsGroup(title = "片源备份（文件导出 / 分享，换机免重花 AI 额度）") {
+                Column(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color.White,
-                        modifier = Modifier.weight(1f).clickable {
-                            val json = app.siteStore.exportAllSitesJson()
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("AI影壳站点备份", json))
-                            statusTip = "已复制全部 ${sites.size} 个站点配置到剪贴板"
-                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(modifier = Modifier.padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
-                            Text("复制备份 JSON", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.White,
+                            modifier = Modifier.weight(1f).clickable {
+                                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+                                exportBackupFileLauncher.launch("ai_videoshell_sites_$stamp.json")
+                            }
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
+                                Text("导出为 JSON 文件", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CinemaCoral,
+                            modifier = Modifier.weight(1f).clickable {
+                                shareBackupJsonFile()
+                            }
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
+                                Text("直接分享文件", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
                         }
                     }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = CinemaElevated,
-                        modifier = Modifier.weight(1f).clickable {
-                            importJsonText = ""
-                            showImportDialog = true
-                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(modifier = Modifier.padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
-                            Text("粘贴恢复备份", color = CinemaWhite, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CinemaElevated,
+                            modifier = Modifier.weight(1f).clickable {
+                                importBackupFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            }
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
+                                Text("选择文件导入恢复", color = CinemaWhite, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = CinemaElevated.copy(alpha = 0.7f),
+                            modifier = Modifier.weight(0.65f).clickable {
+                                importJsonText = ""
+                                showImportDialog = true
+                            }
+                        ) {
+                            Box(modifier = Modifier.padding(vertical = 11.dp), contentAlignment = Alignment.Center) {
+                                Text("粘贴文本恢复", color = CinemaSilver, fontWeight = FontWeight.Medium, fontSize = 12.sp)
+                            }
                         }
                     }
+                    Text(
+                        text = "提示：直接导出或微信/QQ分享 .json 文件，无剪贴板字数上限，安卓/苹果后续备份通用。",
+                        fontSize = 11.sp,
+                        color = CinemaSilver
+                    )
                 }
             }
         }
