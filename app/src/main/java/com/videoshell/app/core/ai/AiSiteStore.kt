@@ -200,6 +200,23 @@ class AiSiteStore(context: Context) {
             }
             prefs.edit().putBoolean("discovered_sites_v36_migrated", true).apply()
         }
+        // v3.3.2 修复测速 3 大误杀 Bug 后，自动解禁此前被误判为「视频分片不可达」的站点并清空过期流缓存重新测速
+        if (!prefs.getBoolean("v332_unban_false_positives", false)) {
+            val disabledCopy = _disabledSiteIds.value.toList()
+            val editor = prefs.edit()
+            disabledCopy.forEach { sid ->
+                val reason = prefs.getString("vspeed_reason_$sid", "").orEmpty()
+                if (reason.contains("分片不可达") || sid in setOf("zdzy", "okzy", "zy360", "ffzy2", "ffzy3", "snzy", "sdzy", "souju3")) {
+                    setSiteDisabled(sid, false)
+                    editor.remove("last_stream_$sid")
+                        .putInt("vspeed_streak_$sid", 0)
+                        .remove("vspeed_reason_$sid")
+                }
+            }
+            editor.putLong("last_video_bench_at", 0L)
+                .putBoolean("v332_unban_false_positives", true)
+                .apply()
+        }
     }
 
     private fun loadDisabledSites() {
@@ -625,85 +642,54 @@ class AiSiteStore(context: Context) {
                     async {
                         sem.withPermit {
                             val prev = prevMap[site.id]
-                            var streamUrl = prefs.getString("last_stream_${site.id}", "").orEmpty()
-                            if (!streamUrl.startsWith("http")) {
-                                runCatching {
-                                    val runner = AiSiteRunner(site.schema, probeClient, appContext)
-                                    val cards = AiSiteRunner.getCachedHome(site.id, "全部", appContext)?.first
-                                        ?: runner.fetchHome(limit = 6, category = "全部", page = 1)
-                                    val firstCard = cards.firstOrNull()
-                                    if (firstCard != null) {
-                                        val detail = runner.fetchDetail(firstCard)
-                                        val (best, _) = runner.selectFastestSource(detail, 0)
-                                        if (best != null && best.streamUrl.startsWith("http")) {
-                                            streamUrl = best.streamUrl
-                                            prefs.edit().putString("last_stream_${site.id}", streamUrl).apply()
-                                        }
+                            var triedAnyStream = false
+
+                            // 1) 先试缓存直链；若缓存过期失效，自动清缓存并重新拉取前 3 部片验证，杜绝过期签名/单片坏链误杀！
+                            val cachedStream = prefs.getString("last_stream_${site.id}", "").orEmpty()
+                            if (cachedStream.startsWith("http")) {
+                                triedAnyStream = true
+                                val cachedRes = probeRealStreamSegment(cachedStream, site, probeClient, prev, force)
+                                if (cachedRes != null) return@withPermit site.id to cachedRes
+                                // 缓存失效（如带时效签名过期），立即清除并拉新片复核
+                                prefs.edit().remove("last_stream_${site.id}").apply()
+                            }
+
+                            // 2) 拉取列表并顺延尝试前 3 部片（解决非凡/索尼等站第 1 部新片偶发坏链导致整站误杀的问题）
+                            var freshStreamRes: SiteSpeedResult? = null
+                            runCatching {
+                                val runner = AiSiteRunner(site.schema, probeClient, appContext)
+                                val cards = AiSiteRunner.getCachedHome(site.id, "全部", appContext)?.first
+                                    ?: runner.fetchHome(limit = 6, category = "全部", page = 1)
+                                for (card in cards.take(3)) {
+                                    val detail = runCatching { runner.fetchDetail(card) }.getOrNull() ?: continue
+                                    val (best, _) = runCatching { runner.selectFastestSource(detail, 0) }.getOrNull() ?: continue
+                                    val candidateUrl = best?.streamUrl.orEmpty()
+                                    if (!candidateUrl.startsWith("http") || candidateUrl == cachedStream) continue
+                                    triedAnyStream = true
+                                    val res = probeRealStreamSegment(candidateUrl, site, probeClient, prev, force)
+                                    if (res != null) {
+                                        prefs.edit().putString("last_stream_${site.id}", candidateUrl).apply()
+                                        freshStreamRes = res
+                                        break
                                     }
                                 }
                             }
 
-                            if (streamUrl.startsWith("http")) {
-                                val t0 = System.currentTimeMillis()
-                                val streamRes = runCatching {
-                                    // 穿透 .m3u8 索引直测真正的第一片 .ts/.m4s 视频分片服务器，彻底杜绝“索引快但视频分片挂了”的假最快！
-                                    val realSegmentUrl = resolveRealMediaSegmentUrl(streamUrl, site.baseUrl, probeClient)
-                                        ?: return@runCatching null
-                                    // 不带 Range 头（部分 CDN 拒收 Range 报 403），模拟 ExoPlayer 真实 GET 流式读前 64KB 后立即断开
-                                    val req = Request.Builder()
-                                        .url(realSegmentUrl)
-                                        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
-                                        .build()
-                                    probeClient.newCall(req).execute().use { resp ->
-                                        val maxBytes = 65536
-                                        var bytes = 0
-                                        resp.body?.byteStream()?.use { ins ->
-                                            val buf = ByteArray(8192)
-                                            while (bytes < maxBytes) {
-                                                val n = ins.read(buf, 0, minOf(buf.size, maxBytes - bytes))
-                                                if (n <= 0) break
-                                                bytes += n
-                                            }
-                                        }
-                                        val elapsedMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
-                                        val ct = resp.header("Content-Type").orEmpty().lowercase()
-                                        val ok = resp.code in listOf(200, 206) && bytes > 1024 && !ct.contains("text/html")
-                                        if (ok) {
-                                            val mbps = (bytes / 1024f / 1024f) / (elapsedMs / 1000f)
-                                            val estStartupMs = if (force || prev == null || prev.videoStartupMs <= 0L) {
-                                                elapsedMs
-                                            } else {
-                                                (prev.videoStartupMs * 0.4 + elapsedMs * 0.6).toLong().coerceAtLeast(1L)
-                                            }
-                                            prefs.edit()
-                                                .putLong("vspeed_ms_${site.id}", estStartupMs)
-                                                .putFloat("vspeed_mbps_${site.id}", mbps)
-                                                .putBoolean("vspeed_ok_${site.id}", true)
-                                                .putBoolean("vspeed_isvid_${site.id}", true)
-                                                .putInt("vspeed_streak_${site.id}", 0)
-                                                .remove("vspeed_reason_${site.id}")
-                                                .apply()
-                                            SiteSpeedResult(
-                                                latencyMs = elapsedMs,
-                                                available = true,
-                                                videoStartupMs = estStartupMs,
-                                                streamMbps = mbps,
-                                                isVideoMeasured = true,
-                                                playSuccessCount = prev?.playSuccessCount ?: prefs.getInt("play_ok_${site.id}", 0),
-                                                playFailCount = prev?.playFailCount ?: prefs.getInt("play_fail_${site.id}", 0),
-                                                consecutivePlayFails = prev?.consecutivePlayFails ?: prefs.getInt("play_cfail_${site.id}", 0)
-                                            )
-                                        } else null
-                                    }
-                                }.getOrNull()
-                                if (streamRes != null) return@withPermit site.id to streamRes
-                                // 若已知该站拿到了 .m3u8 但真实视频分片拉取失败，直接标记分片不可达并计入失败，不回退接口假绿！
+                            if (freshStreamRes != null) return@withPermit site.id to freshStreamRes!!
+
+                            if (triedAnyStream) {
+                                // 连续试了最多 3 部真实视频仍全部分片不可达，才判定分片不可达
                                 val nextStreak = (prev?.failStreak ?: prefs.getInt("vspeed_streak_${site.id}", 0)) + 1
                                 val failRes = SiteSpeedResult(
                                     latencyMs = 9999L,
                                     available = false,
                                     failReason = "视频分片不可达",
-                                    failStreak = nextStreak
+                                    failStreak = nextStreak,
+                                    playSuccessCount = prev?.playSuccessCount ?: prefs.getInt("play_ok_${site.id}", 0),
+                                    playFailCount = prev?.playFailCount ?: prefs.getInt("play_fail_${site.id}", 0),
+                                    consecutivePlayFails = prev?.consecutivePlayFails ?: prefs.getInt("play_cfail_${site.id}", 0),
+                                    watermarkState = prev?.watermarkState ?: prefs.getInt("wm_state_${site.id}", 0),
+                                    watermarkNote = prev?.watermarkNote ?: prefs.getString("wm_note_${site.id}", "").orEmpty()
                                 )
                                 if (nextStreak >= 2) setSiteDisabled(site.id, true, "视频分片不可达")
                                 prefs.edit()
@@ -803,7 +789,78 @@ class AiSiteStore(context: Context) {
         }
     }
 
-    /** 穿透 .m3u8 主索引 -> 子索引，提取第一片真实视频分片（.ts/.m4s）URL 进行真实流测速 */
+    /** 真实下载单条视频流首片分片（前 64KB），兼容无 Referer 与 m3u8 同源 Referer 双模式 */
+    private fun probeRealStreamSegment(
+        streamUrl: String,
+        site: StoredSite,
+        probeClient: OkHttpClient,
+        prev: SiteSpeedResult?,
+        force: Boolean
+    ): SiteSpeedResult? = runCatching {
+        val t0 = System.currentTimeMillis()
+        val realSegmentUrl = resolveRealMediaSegmentUrl(streamUrl, site.baseUrl, probeClient)
+            ?: return@runCatching null
+        val m3u8Origin = runCatching {
+            val u = java.net.URI.create(streamUrl)
+            "${u.scheme}://${u.authority}/"
+        }.getOrNull()
+        val refererAttempts = listOfNotNull(null, m3u8Origin)
+        for (ref in refererAttempts) {
+            val rb = Request.Builder()
+                .url(realSegmentUrl)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+            if (!ref.isNullOrBlank()) rb.header("Referer", ref)
+            val result = runCatching {
+                probeClient.newCall(rb.build()).execute().use { resp ->
+                    val maxBytes = 65536
+                    var bytes = 0
+                    resp.body?.byteStream()?.use { ins ->
+                        val buf = ByteArray(8192)
+                        while (bytes < maxBytes) {
+                            val n = ins.read(buf, 0, minOf(buf.size, maxBytes - bytes))
+                            if (n <= 0) break
+                            bytes += n
+                        }
+                    }
+                    val elapsedMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+                    val ct = resp.header("Content-Type").orEmpty().lowercase()
+                    val ok = resp.code in listOf(200, 206) && bytes > 1024 && !ct.contains("text/html")
+                    if (ok) {
+                        val mbps = (bytes / 1024f / 1024f) / (elapsedMs / 1000f)
+                        val estStartupMs = if (force || prev == null || prev.videoStartupMs <= 0L) {
+                            elapsedMs
+                        } else {
+                            (prev.videoStartupMs * 0.4 + elapsedMs * 0.6).toLong().coerceAtLeast(1L)
+                        }
+                        prefs.edit()
+                            .putLong("vspeed_ms_${site.id}", estStartupMs)
+                            .putFloat("vspeed_mbps_${site.id}", mbps)
+                            .putBoolean("vspeed_ok_${site.id}", true)
+                            .putBoolean("vspeed_isvid_${site.id}", true)
+                            .putInt("vspeed_streak_${site.id}", 0)
+                            .remove("vspeed_reason_${site.id}")
+                            .apply()
+                        SiteSpeedResult(
+                            latencyMs = elapsedMs,
+                            available = true,
+                            videoStartupMs = estStartupMs,
+                            streamMbps = mbps,
+                            isVideoMeasured = true,
+                            playSuccessCount = prev?.playSuccessCount ?: prefs.getInt("play_ok_${site.id}", 0),
+                            playFailCount = prev?.playFailCount ?: prefs.getInt("play_fail_${site.id}", 0),
+                            consecutivePlayFails = prev?.consecutivePlayFails ?: prefs.getInt("play_cfail_${site.id}", 0),
+                            watermarkState = prev?.watermarkState ?: prefs.getInt("wm_state_${site.id}", 0),
+                            watermarkNote = prev?.watermarkNote ?: prefs.getString("wm_note_${site.id}", "").orEmpty()
+                        )
+                    } else null
+                }
+            }.getOrNull()
+            if (result != null) return@runCatching result
+        }
+        null
+    }.getOrNull()
+
+    /** 穿透 .m3u8 主索引 -> 子索引，提取第一片真实视频分片（.ts/.m4s）URL 进行真实流测速（先无 Referer 贴合 ExoPlayer，失败再带站点 Referer 回退） */
     private fun resolveRealMediaSegmentUrl(
         streamUrl: String,
         siteBaseUrl: String,
@@ -812,14 +869,22 @@ class AiSiteStore(context: Context) {
     ): String? {
         if (!streamUrl.contains(".m3u8", ignoreCase = true)) return streamUrl
         if (depth > 2) return null
-        val req = Request.Builder()
-            .url(streamUrl)
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
-            .header("Referer", "${siteBaseUrl.trimEnd('/')}/")
-            .build()
-        val text = client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            resp.body?.string().orEmpty()
+        val refererCandidates = listOf(null, "${siteBaseUrl.trimEnd('/')}/")
+        var text = ""
+        for (ref in refererCandidates) {
+            val rb = Request.Builder()
+                .url(streamUrl)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+            if (!ref.isNullOrBlank()) rb.header("Referer", ref)
+            val fetched = runCatching {
+                client.newCall(rb.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+                }
+            }.getOrDefault("")
+            if (fetched.contains("#EXTM3U")) {
+                text = fetched
+                break
+            }
         }
         if (!text.contains("#EXTM3U")) return null
         val firstLine = text.lines()
